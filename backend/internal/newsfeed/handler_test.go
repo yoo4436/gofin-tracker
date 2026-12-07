@@ -50,3 +50,15 @@ func TestHandlerValidatesQueryAndHidesProviderError(t *testing.T) {
 		t.Fatalf("unexpected provider failure response: %d %s", failure.Code, failure.Body.String())
 	}
 }
+
+func TestHandlerReturnsTooManyRequestsWhenRateLimited(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/news", NewHandler(providerStub{err: ErrRateLimited}))
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/news?q=AI", nil))
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") == "" {
+		t.Fatalf("unexpected response: %d %v", response.Code, response.Header())
+	}
+}
