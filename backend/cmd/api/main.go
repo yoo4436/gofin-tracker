@@ -265,10 +265,11 @@ func main() {
 
 	v1 := r.Group("/api/v1")
 	{
-		// 最新新聞快取 5 分鐘，在新聞即時性與鉅亨網請求量之間取平衡。
+		// 最新新聞快取 5 分鐘、搜尋結果快取 1 分鐘，並限制搜尋打上游的頻率；
+		// 預設值見 newsfeed.CacheConfig。
 		newsProvider := newsfeed.NewCachedProvider(
 			newsfeed.NewCNYESClient(newsfeed.Config{BaseURL: os.Getenv("CNYES_API_BASE_URL")}),
-			5*time.Minute,
+			newsfeed.CacheConfig{},
 		)
 		v1.GET("/news", newsfeed.NewHandler(newsProvider))
 
