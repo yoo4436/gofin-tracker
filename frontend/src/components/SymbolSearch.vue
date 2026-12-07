@@ -63,22 +63,31 @@ const searchContainerRef = ref<HTMLElement | null>(null);
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080';
 
-// 已知限制：沒有取消前一次請求，快速輸入時較慢的舊結果可能覆蓋新結果。
+// 每次查詢會取消前一個請求，避免較慢的舊結果覆蓋新結果。
 // 請求失敗時保留原清單並只記錄到 console，不中斷使用者操作。
+let requestController: AbortController | null = null;
+
 const fetchSymbols = async (query = '') => {
+  requestController?.abort();
+  const controller = new AbortController();
+  requestController = controller;
   isLoading.value = true;
   try {
     const url = query 
       ? `${API_BASE_URL}/api/v1/symbols?q=${encodeURIComponent(query)}`
       : `${API_BASE_URL}/api/v1/symbols`;
       
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) throw new Error('API 請求失敗');
-    symbols.value = await res.json();
+    const data: SymbolItem[] = await res.json();
+    if (controller.signal.aborted) return;
+    symbols.value = data;
   } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return;
     console.error('獲取商品清單失敗:', error);
   } finally {
-    isLoading.value = false;
+    // 只有最新一次請求可以結束載入狀態，避免被取消的舊請求提早關掉載入提示。
+    if (requestController === controller) isLoading.value = false;
   }
 };
 
@@ -118,6 +127,9 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside);
+  // 元件卸載後不應再送出排程中的查詢或處理尚未回來的結果。
+  if (debounceTimer) clearTimeout(debounceTimer);
+  requestController?.abort();
 });
 </script>
 
