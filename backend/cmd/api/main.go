@@ -1,15 +1,23 @@
+// Command api 是 GoFin-Tracker 的 HTTP API 伺服器（部署於 Render），
+// 提供商品清單、K 線與技術指標、新聞、日報查詢及日報管理端點。
+//
+// 必要環境變數為 DATABASE_URL，其餘設定見專案根目錄的 .env.example。
 package main
 
 import (
+	"context"
 	"database/sql"
-	"fmt" // 新增：用於格式化字串拼接 SQL
+	"errors"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -22,38 +30,42 @@ import (
 	"index-system-backend/backend/internal/newssearch"
 )
 
-// SymbolResponse 定義商品清單的回傳格式
+// SymbolResponse 是 GET /api/v1/symbols 的單筆資料。
+// 同一商品在不同交易所各算一筆，前端以 ExchangeSymbolID 查詢 K 線。
 type SymbolResponse struct {
 	ID               int    `json:"id"`
 	ExchangeSymbolID int    `json:"exchange_symbol_id"`
 	SymbolCode       string `json:"symbol_code"`
 	Name             string `json:"name"`
 	MarketType       string `json:"market_type"`
-	ExchangeName     string `json:"exchange_name"` // 這是 JOIN 拿到的交易所名稱
+	ExchangeName     string `json:"exchange_name"`
 }
 
-// 升級回應結構體：包進所有全新指標
+// KlineResponse 是 GET /api/v1/klines 的單根 K 線與技術指標。
+// Time 為 Unix 秒數，可直接交給前端 lightweight-charts 使用；
+// 指標欄位名稱（含 bbi* 前綴）已被前端依賴，修改時需同步調整 DashboardView。
 type KlineResponse struct {
 	Time  int64   `json:"time"`
 	Open  float64 `json:"open"`
 	High  float64 `json:"high"`
 	Low   float64 `json:"low"`
 	Close float64 `json:"close"`
-	// MACD
+	// MACD (12, 26, 9)
 	Dif  float64 `json:"dif"`
 	Dea  float64 `json:"dea"`
 	Hist float64 `json:"hist"`
-	// MA 線
+	// 簡單移動平均線
 	Ma7  float64 `json:"ma7"`
 	Ma25 float64 `json:"ma25"`
-	// 布林帶
+	// 布林通道 (20, 2)
 	BbiUpper  float64 `json:"bbiUpper"`
 	BbiMiddle float64 `json:"bbiMiddle"`
 	BbiLower  float64 `json:"bbiLower"`
-	// RSI
+	// RSI (14)
 	Rsi float64 `json:"rsi"`
 }
 
+// DailyReport 是公開日報 API 的回應格式；列表 API 不回傳 Content 以減少傳輸量。
 type DailyReport struct {
 	ID            int       `json:"id"`
 	Title         string    `json:"title"`
@@ -64,8 +76,108 @@ type DailyReport struct {
 	PublishedAt   time.Time `json:"published_at"`
 }
 
+// defaultAllowedOrigins 在未設定 CORS_ALLOWED_ORIGINS 時使用，涵蓋本機開發與正式前端網域。
 const defaultAllowedOrigins = "http://localhost:5173,https://gofin-tracker-flame.vercel.app"
 
+// HTTP 逾時用來限制慢速或閒置連線長時間佔用伺服器資源（例如 Slowloris）。
+// WriteTimeout 只涵蓋一般公開 API；耗時的 AI 日報產生端點會在 handler 內自行延長期限。
+const (
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 30 * time.Second
+	idleTimeout       = 60 * time.Second
+	maxHeaderBytes    = 1 << 20
+	shutdownTimeout   = 10 * time.Second
+)
+
+// Supabase 對每個專案的連線數有上限，未設上限時突發流量可能耗盡連線。
+// 預設值偏保守，部署時可用環境變數依方案調整。
+const (
+	defaultDBMaxOpenConns    = 10
+	defaultDBMaxIdleConns    = 5
+	defaultDBConnMaxLifetime = 30 * time.Minute
+	defaultDBConnMaxIdleTime = 5 * time.Minute
+)
+
+// configureGinMode 在未指定 GIN_MODE 時預設使用 release，
+// 避免正式環境輸出 debug 訊息；本機開發可明確設定 GIN_MODE=debug。
+func configureGinMode() {
+	if strings.TrimSpace(os.Getenv(gin.EnvGinMode)) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+}
+
+// configureDBPool 依環境變數設定連線池上限，未設定或格式錯誤時使用預設值。
+func configureDBPool(db *sql.DB) {
+	maxOpen := envPositiveInt("DB_MAX_OPEN_CONNS", defaultDBMaxOpenConns)
+	maxIdle := envPositiveInt("DB_MAX_IDLE_CONNS", defaultDBMaxIdleConns)
+	// 閒置連線數大於開啟上限沒有意義，database/sql 也會自動縮減，這裡先對齊以免設定誤導。
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
+	// 定期汰換連線，讓連線池或資料庫重啟後的失效連線能被替換。
+	db.SetConnMaxLifetime(defaultDBConnMaxLifetime)
+	db.SetConnMaxIdleTime(defaultDBConnMaxIdleTime)
+}
+
+func envPositiveInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		log.Printf("%s=%q 不是正整數，改用預設值 %d", key, raw, fallback)
+		return fallback
+	}
+	return value
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
+// runHTTPServer 在收到 SIGINT/SIGTERM（Render 重新部署時會送出）後停止接收新連線，
+// 並給進行中的請求 shutdownTimeout 的時間完成。
+func runHTTPServer(server *http.Server) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Println("收到停止訊號，開始關閉 HTTP 伺服器")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return server.Shutdown(shutdownCtx)
+}
+
+// corsMiddleware 只允許白名單內的瀏覽器來源。
+//
+// 不在白名單的 Origin 直接回 403，而不是只省略 CORS 標頭，讓設定錯誤時比較容易察覺。
+// 沒有 Origin 標頭的請求（排程、curl 等伺服器端呼叫）一律放行，
+// 所以 CORS 不能取代身分驗證；管理端點另有 token 檢查。
 func corsMiddleware(rawOrigins string) gin.HandlerFunc {
 	if strings.TrimSpace(rawOrigins) == "" {
 		rawOrigins = defaultAllowedOrigins
@@ -79,6 +191,7 @@ func corsMiddleware(rawOrigins string) gin.HandlerFunc {
 	}
 
 	return func(c *gin.Context) {
+		// 回應內容會隨 Origin 改變，需告知快取不要把某個來源的回應給其他來源使用。
 		c.Header("Vary", "Origin")
 		origin := c.GetHeader("Origin")
 		if origin != "" {
@@ -100,6 +213,7 @@ func corsMiddleware(rawOrigins string) gin.HandlerFunc {
 }
 
 func main() {
+	// 正式環境（Render）直接注入環境變數，沒有 .env 屬於正常情況，不視為錯誤。
 	err := godotenv.Load()
 	if err != nil {
 		log.Println("本地未找到 .env 檔案，將直接讀取系統環境變數")
@@ -110,12 +224,15 @@ func main() {
 		log.Fatal("找不到 DATABASE_URL 環境變數")
 	}
 
+	// sql.Open 只驗證參數並建立連線池，不會真的連上資料庫；連線在第一次查詢時建立。
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
 		log.Fatalf("資料庫連線失敗: %v", err)
 	}
 	defer db.Close()
+	configureDBPool(db)
 
+	configureGinMode()
 	r := gin.Default()
 
 	r.Use(corsMiddleware(os.Getenv("CORS_ALLOWED_ORIGINS")))
@@ -127,6 +244,8 @@ func main() {
 		})
 	})
 
+	// 未設定 GEMINI_API_KEY 時 dailyReportService 保持 nil，
+	// 產生端點會回 503，其他 API 不受影響。發布端點只需要資料庫，所以不受此限制。
 	dailyReportRepository := dailyreport.NewSQLRepository(db)
 	var dailyReportService *dailyreport.Service
 	if apiKey := os.Getenv("GEMINI_API_KEY"); apiKey != "" {
@@ -146,6 +265,7 @@ func main() {
 
 	v1 := r.Group("/api/v1")
 	{
+		// 最新新聞快取 5 分鐘，在新聞即時性與鉅亨網請求量之間取平衡。
 		newsProvider := newsfeed.NewCachedProvider(
 			newsfeed.NewCNYESClient(newsfeed.Config{BaseURL: os.Getenv("CNYES_API_BASE_URL")}),
 			5*time.Minute,
@@ -155,12 +275,15 @@ func main() {
 		v1.POST("/admin/daily-reports/generate", dailyreport.NewGenerateHandler(dailyReportService, os.Getenv("DAILY_REPORT_API_TOKEN")))
 		v1.POST("/admin/daily-reports/:id/publish", dailyreport.NewPublishHandler(dailyReportRepository, os.Getenv("DAILY_REPORT_API_TOKEN")))
 
-		// 獲取商品清單與動態搜尋 API
+		// GET /api/v1/symbols?market_type=&q=
+		// 回傳商品清單，可依市場類型過濾，或以 q 對代碼與名稱做不分大小寫的部分比對。
 		v1.GET("/symbols", func(c *gin.Context) {
 			marketType := c.Query("market_type")
-			searchQuery := c.Query("q") // 接收前端傳來名叫 'q' 的搜尋字串
+			searchQuery := c.Query("q")
 
-			// 修改 SQL 查詢：加入 COALESCE 防止 NULL 炸掉程式
+			// COALESCE 讓可能為 NULL 的欄位掃描成空字串，避免 Scan 到 string 時失敗。
+			// 下方的過濾條件會用 AND 接在最後一個 JOIN 的 ON 子句後面：
+			// 對 INNER JOIN 而言效果等同 WHERE，但在這段 SQL 之後新增 JOIN 或 WHERE 時要特別注意。
 			baseQuery := `
 				SELECT 
 					s.id,
@@ -174,28 +297,26 @@ func main() {
 				INNER JOIN exchange e ON es.exchange_id = e.id
 			`
 
-			// 用來存放要帶入 SQL 的動態參數 (防止 SQL Injection)
+			// 使用者輸入一律透過 $n 參數傳入，字串拼接只用來產生參數編號，避免 SQL injection。
 			var args []interface{}
 			paramIndex := 1
 
-			// 判斷是否需要過濾市場類型
 			if marketType != "" {
 				baseQuery += fmt.Sprintf(` AND s.market_type = $%d`, paramIndex)
 				args = append(args, marketType)
 				paramIndex++
 			}
 
-			// 判斷是否有搜尋關鍵字 (使用 ILIKE 達成不分大小寫的模糊搜尋)
+			// 前後加 % 做部分比對，代碼與名稱共用同一個參數。
+			// 這種寫法用不到一般 B-tree 索引；商品數量變多時可考慮 pg_trgm 索引。
 			if searchQuery != "" {
 				baseQuery += fmt.Sprintf(` AND (s.symbol_code ILIKE $%d OR s.name ILIKE $%d)`, paramIndex, paramIndex)
-				// 例如搜尋 "btc"，就會變成找包含 btc 的代碼或中文名稱
 				searchTerm := "%" + searchQuery + "%"
 				args = append(args, searchTerm)
 			}
 
 			baseQuery += ` ORDER BY es.id ASC;`
 
-			// 執行查詢，將 args 展開帶入
 			rows, err := db.Query(baseQuery, args...)
 			if err != nil {
 				log.Println("資料庫查詢失敗:", err)
@@ -207,7 +328,7 @@ func main() {
 			var symbols []SymbolResponse
 			for rows.Next() {
 				var s SymbolResponse
-				// 把錯誤印出來：這樣萬一還是錯，我們看終端機就知道兇手是哪個欄位！
+				// 單筆資料格式異常時記錄後略過，不讓整個清單失敗。
 				if err := rows.Scan(&s.ID, &s.ExchangeSymbolID, &s.SymbolCode, &s.Name, &s.MarketType, &s.ExchangeName); err != nil {
 					log.Println("⚠️ 資料解析錯誤 (請檢查欄位名稱或型別):", err)
 					continue
@@ -215,7 +336,7 @@ func main() {
 				symbols = append(symbols, s)
 			}
 
-			// 確保如果沒有資料時，回傳的是 [] 而不是 null，避免前端炸掉
+			// nil slice 會序列化成 null，改成空陣列讓前端可以直接迭代。
 			if symbols == nil {
 				symbols = []SymbolResponse{}
 			}
@@ -223,7 +344,8 @@ func main() {
 			c.JSON(http.StatusOK, symbols)
 		})
 
-		// 獲取 K 線與技術指標 API
+		// GET /api/v1/klines?exchange_symbol_id=
+		// 回傳最近最多 100 根日 K 線與技術指標，指標在後端計算，前端只負責繪圖。
 		v1.GET("/klines", func(c *gin.Context) {
 			exchangeSymbolID, err := strconv.Atoi(c.Query("exchange_symbol_id"))
 			if err != nil || exchangeSymbolID <= 0 {
@@ -231,6 +353,7 @@ func main() {
 				return
 			}
 
+			// 先確認商品存在，才能區分「商品不存在（404）」與「商品存在但尚無 K 線（回傳空陣列）」。
 			var exists bool
 			if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM exchange_symbol WHERE id = $1)", exchangeSymbolID).Scan(&exists); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "exchange_symbol_lookup_failed"})
@@ -241,6 +364,7 @@ func main() {
 				return
 			}
 			// 多抓 30 根作為 EMA/RSI 熱身期，計算後只回傳最新 100 根。
+			// 查詢使用 idx_klines_exchange_symbol_interval_time 索引，ORDER BY ... DESC LIMIT 不需排序整張表。
 			query := `SELECT time, open_price, high_price, low_price, close_price 
 					  FROM klines 
 					  WHERE exchange_symbol_id = $1 AND interval = '1d'
@@ -278,14 +402,13 @@ func main() {
 			slices.Reverse(klines)
 			slices.Reverse(closePrices)
 
-			// 記憶體一擊流：一次算好所有技術指標
+			// 每個指標都回傳與 closePrices 等長的陣列，索引與 klines 一一對應。
 			dif, dea, hist := calculateMACD(closePrices)
 			ma7 := calculateSMA(closePrices, 7)
 			ma25 := calculateSMA(closePrices, 25)
 			bbUpper, bbMiddle, bbLower := calculateBollingerBands(closePrices, 20, 2.0)
 			rsi := calculateRSI(closePrices, 14)
 
-			// 將算好的指標數據塞回原本的 klines 陣列中
 			for i := 0; i < len(klines); i++ {
 				klines[i].Dif = dif[i]
 				klines[i].Dea = dea[i]
@@ -298,7 +421,8 @@ func main() {
 				klines[i].Rsi = rsi[i]
 			}
 
-			// 移除最多 30 根熱身資料，API 最多回傳 100 根。
+			// 移除 30 根熱身資料，API 最多回傳 100 根。
+			// 資料不足 30 根時全部保留，此時前段指標尚未穩定（例如 RSI 前 14 根為 0）。
 			if len(klines) > 30 {
 				klines = klines[30:]
 			}
@@ -306,7 +430,9 @@ func main() {
 			c.JSON(http.StatusOK, klines)
 		})
 
-		// 取得日報列表 API
+		// GET /api/v1/reports
+		// 只回傳已發布的日報，新到舊排序。目前沒有分頁，日報數量變多時需要加上 LIMIT。
+		// 沒有資料時會回傳 null（nil slice），前端 fetchReports 已將 null 視為空陣列。
 		v1.GET("/reports", func(c *gin.Context) {
 			rows, err := db.Query("SELECT id, title, summary, COALESCE(cover_image_url, ''), is_premium, published_at FROM daily_reports WHERE status = 'published' AND published_at IS NOT NULL ORDER BY published_at DESC")
 			if err != nil {
@@ -326,7 +452,9 @@ func main() {
 			c.JSON(http.StatusOK, reports)
 		})
 
-		// 2. 取得單篇日報內文 API
+		// GET /api/v1/reports/:id
+		// 草稿與封存的日報一律回 404，避免未發布內容被猜 ID 讀到。
+		// 非數字 ID 與資料庫錯誤目前也都回 404。
 		v1.GET("/reports/:id", func(c *gin.Context) {
 			id := c.Param("id")
 			var r DailyReport
@@ -345,14 +473,20 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	r.Run(":" + port)
+	if err := runHTTPServer(newHTTPServer(":"+port, r)); err != nil {
+		log.Fatalf("HTTP 伺服器異常停止: %v", err)
+	}
 }
 
 // =========================================================================
-// 技術指標核心演算法 (純 Go 實作)
+// 技術指標演算法
+//
+// 所有函式輸入依時間正序排列的收盤價，輸出與輸入等長的陣列，
+// 資料不足時對應位置維持 0 或採下方註明的替代值，呼叫端不需另外處理長度。
 // =========================================================================
 
-// 1. 計算簡單移動平均線 (SMA)
+// calculateSMA 計算簡單移動平均線，以滑動視窗累加維持 O(n)。
+// 前 period-1 筆尚未滿一個週期，改用目前為止的平均值，讓線條從第一根 K 線就連續顯示。
 func calculateSMA(prices []float64, period int) []float64 {
 	sma := make([]float64, len(prices))
 	if len(prices) < period {
@@ -361,7 +495,7 @@ func calculateSMA(prices []float64, period int) []float64 {
 	var sum float64
 	for i := 0; i < period; i++ {
 		sum += prices[i]
-		sma[i] = sum / float64(i+1) // 前期未滿週期時的平滑處理
+		sma[i] = sum / float64(i+1)
 	}
 	sma[period-1] = sum / float64(period)
 
@@ -372,7 +506,8 @@ func calculateSMA(prices []float64, period int) []float64 {
 	return sma
 }
 
-// 2. 計算指數移動平均線 (EMA)
+// calculateEMA 計算指數移動平均線，以第一筆價格作為初始值，
+// 因此前段數值會受初始值影響，這也是 /klines 多抓熱身資料的原因。
 func calculateEMA(prices []float64, period int) []float64 {
 	ema := make([]float64, len(prices))
 	if len(prices) == 0 {
@@ -386,7 +521,8 @@ func calculateEMA(prices []float64, period int) []float64 {
 	return ema
 }
 
-// 3. 計算 MACD
+// calculateMACD 回傳 DIF（EMA12 - EMA26）、DEA（DIF 的 EMA9）與柱狀圖（DIF - DEA）。
+// 柱狀圖沒有乘以 2，與部分看盤軟體的慣例不同。
 func calculateMACD(prices []float64) ([]float64, []float64, []float64) {
 	length := len(prices)
 	dif := make([]float64, length)
@@ -406,7 +542,9 @@ func calculateMACD(prices []float64) ([]float64, []float64, []float64) {
 	return dif, dea, hist
 }
 
-// 4. 計算布林帶 (Bollinger Bands)
+// calculateBollingerBands 回傳上軌、中軌（SMA）與下軌，k 為標準差倍數。
+// 未滿一個週期時上下軌等於收盤價，避免畫出沒有意義的通道。
+// 標準差使用母體標準差（除以 period）。
 func calculateBollingerBands(prices []float64, period int, k float64) ([]float64, []float64, []float64) {
 	length := len(prices)
 	upper := make([]float64, length)
@@ -419,7 +557,6 @@ func calculateBollingerBands(prices []float64, period int, k float64) ([]float64
 			lower[i] = prices[i]
 			continue
 		}
-		// 計算標準差
 		var variance float64
 		for j := i - period + 1; j <= i; j++ {
 			variance += math.Pow(prices[j]-middle[i], 2)
@@ -431,7 +568,8 @@ func calculateBollingerBands(prices []float64, period int, k float64) ([]float64
 	return upper, middle, lower
 }
 
-// 5. 計算 RSI (14) - Wilder's Smoothing 標準算法
+// calculateRSI 以 Wilder 平滑法計算 RSI：第一個值使用前 period 筆漲跌幅的簡單平均，
+// 之後以 (前值 * (period-1) + 本期) / period 遞推。前 period 筆沒有足夠資料，維持 0。
 func calculateRSI(prices []float64, period int) []float64 {
 	length := len(prices)
 	rsi := make([]float64, length)

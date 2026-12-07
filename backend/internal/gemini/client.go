@@ -1,3 +1,5 @@
+// Package gemini 是 Google Gemini generateContent API 的精簡客戶端，
+// 只實作日報需要的 structured output（JSON Schema）功能。
 package gemini
 
 import (
@@ -14,11 +16,13 @@ import (
 )
 
 const (
-	defaultBaseURL   = "https://generativelanguage.googleapis.com/v1beta"
-	defaultModel     = "gemini-3.6-flash"
+	defaultBaseURL = "https://generativelanguage.googleapis.com/v1beta"
+	defaultModel   = "gemini-3.6-flash"
+	// 限制讀取上限，避免異常的大型回應耗盡記憶體；正常的日報回應遠小於此值。
 	maxResponseBytes = 4 << 20
 )
 
+// Config 中空白的欄位會使用預設值；HTTPClient 主要供測試注入。
 type Config struct {
 	APIKey     string
 	Model      string
@@ -26,6 +30,7 @@ type Config struct {
 	HTTPClient *http.Client
 }
 
+// Client 可被多個 goroutine 共用。
 type Client struct {
 	apiKey     string
 	model      string
@@ -46,6 +51,7 @@ func NewClient(config Config) *Client {
 
 	httpClient := config.HTTPClient
 	if httpClient == nil {
+		// 產生長篇結構化內容可能需要數十秒，逾時設得比一般 API 寬鬆。
 		httpClient = &http.Client{Timeout: 2 * time.Minute}
 	}
 
@@ -57,6 +63,7 @@ func NewClient(config Config) *Client {
 	}
 }
 
+// ModelName 回傳實際使用的模型名稱，會記錄在日報草稿中以利追查。
 func (c *Client) ModelName() string {
 	return c.model
 }
@@ -119,6 +126,8 @@ func (c *Client) GenerateJSON(ctx context.Context, prompt string, schema map[str
 	return nil
 }
 
+// generate 送出請求並檢查回應是否含有內容。安全機制擋下請求時，
+// Gemini 會回 200 但沒有 candidates，這裡把它轉成帶有 BlockReason 的錯誤。
 func (c *Client) generate(ctx context.Context, payload generateRequest) (generateResponse, error) {
 	if c.apiKey == "" {
 		return generateResponse{}, errors.New("Gemini API key is not configured")
@@ -138,6 +147,7 @@ func (c *Client) generate(ctx context.Context, payload generateRequest) (generat
 		return generateResponse{}, fmt.Errorf("create Gemini request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// API key 放在標頭而不是網址參數，避免出現在代理伺服器或錯誤訊息記錄的 URL 中。
 	req.Header.Set("x-goog-api-key", c.apiKey)
 
 	resp, err := c.httpClient.Do(req)
@@ -171,6 +181,7 @@ func (c *Client) generate(ctx context.Context, payload generateRequest) (generat
 	return result, nil
 }
 
+// responseText 串接第一個候選回應的所有文字片段；模型有時會把 JSON 拆成多段回傳。
 func responseText(result generateResponse) string {
 	var output strings.Builder
 	for _, responsePart := range result.Candidates[0].Content.Parts {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+// Vite 專案範本留下的元件，目前沒有任何頁面使用。
 import { ref } from 'vue'
 import viteLogo from '../assets/vite.svg'
 import heroImg from '../assets/hero.png'
