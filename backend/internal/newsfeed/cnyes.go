@@ -17,11 +17,13 @@ import (
 
 const (
 	defaultCNYESBaseURL = "https://api.cnyes.com/media/api/v1"
-	// maxResponseBytes 限制從 CNYES API 讀取的最大字節數，以避免過大的響應導致內存問題
-	maxResponseBytes   = 4 << 20
+	// maxResponseBytes 限制從 CNYES API 讀取的最大位元組數，避免異常的大型回應耗盡記憶體。
+	maxResponseBytes = 4 << 20
+	// 每個分類多抓一些，經過分類過濾與去重後仍能湊滿每類 10 則。
 	categoryFetchLimit = 30
 )
 
+// Category 是新聞頁的三個分頁，與前端 NewsCategory 型別一一對應。
 type Category string
 
 const (
@@ -53,16 +55,19 @@ type Provider interface {
 	Fetch(context.Context, string) (Feed, error)
 }
 
+// Config 中空白的欄位會使用預設值；HTTPClient 主要供測試注入。
 type Config struct {
 	BaseURL    string
 	HTTPClient *http.Client
 }
 
+// CNYESClient 呼叫鉅亨網公開 API，並把原始資料轉成 Article。
 type CNYESClient struct {
 	baseURL    string
 	httpClient *http.Client
 }
 
+// cnyes* 型別只宣告實際用到的欄位，上游新增欄位不會影響解析。
 type cnyesResponse struct {
 	Items struct {
 		Data []cnyesArticle `json:"data"`
@@ -107,10 +112,11 @@ func NewCNYESClient(config Config) *CNYESClient {
 	return &CNYESClient{baseURL: baseURL, httpClient: httpClient}
 }
 
+// Fetch 在 query 為空時取得最新新聞，否則以關鍵字搜尋；結果依發布時間新到舊排序。
 func (c *CNYESClient) Fetch(ctx context.Context, query string) (Feed, error) {
 	query = strings.TrimSpace(query)
-	var articles []Article // nil slice
-	var err error          // 非 nil 的空 slice
+	var articles []Article
+	var err error
 	if query == "" {
 		articles, err = c.fetchLatest(ctx)
 	} else {
@@ -119,6 +125,7 @@ func (c *CNYESClient) Fetch(ctx context.Context, query string) (Feed, error) {
 	if err != nil {
 		return Feed{}, err
 	}
+	// 確保 JSON 輸出為 [] 而不是 null，前端不必另外處理 null。
 	if articles == nil {
 		articles = []Article{}
 	}
@@ -128,18 +135,19 @@ func (c *CNYESClient) Fetch(ctx context.Context, query string) (Feed, error) {
 	return Feed{Query: query, FetchedAt: time.Now().UTC(), Articles: articles}, nil
 }
 
+// fetchLatest 並行抓取台股與國際股市兩個分類。只要有一個分類成功就回傳部分結果，
+// 讓單一分類故障時新聞頁仍有內容可看。
 func (c *CNYESClient) fetchLatest(ctx context.Context) ([]Article, error) {
 	type result struct {
 		articles []cnyesArticle
 		err      error
 	}
-	// 使用 channel 和 WaitGroup 來並行抓取不同分類的新聞，並收集結果
+	// channel 容量等於 goroutine 數量，送出結果時不會阻塞，可以先 Wait 再讀取。
 	results := make(chan result, 2)
 	var waitGroup sync.WaitGroup
 	for _, slug := range []string{"tw_stock", "wd_stock"} {
 		waitGroup.Add(1)
 		go func(categorySlug string) {
-			// 確保在 goroutine 結束時調用 Done，避免 WaitGroup 永遠等待
 			defer waitGroup.Done()
 			items, err := c.request(ctx, "/newslist/category/"+categorySlug, url.Values{
 				"limit": []string{fmt.Sprint(categoryFetchLimit)},
@@ -147,7 +155,7 @@ func (c *CNYESClient) fetchLatest(ctx context.Context) ([]Article, error) {
 			results <- result{articles: items, err: err}
 		}(slug)
 	}
-	// 等待所有 goroutine 完成後關閉 channel，避免死鎖
+	// 全部完成後才關閉 channel，下方的 range 才會結束。
 	waitGroup.Wait()
 	close(results)
 
@@ -158,9 +166,9 @@ func (c *CNYESClient) fetchLatest(ctx context.Context) ([]Article, error) {
 			failures = append(failures, response.err)
 			continue
 		}
-		//normalize 先轉換資料。 後面的 ... 是把 slice 拆開逐筆加入
 		all = append(all, normalize(response.articles)...)
 	}
+	// 兩個分類都失敗才視為錯誤。
 	if len(failures) == 2 {
 		return nil, fmt.Errorf("fetch CNYES news categories: %w", errors.Join(failures...))
 	}
@@ -178,13 +186,13 @@ func (c *CNYESClient) fetchSearch(ctx context.Context, query string) ([]Article,
 	return deduplicateAndLimit(normalize(items), 10), nil
 }
 
+// request 呼叫鉅亨網 API 並解析文章列表，request context 取消時會中止請求。
 func (c *CNYESClient) request(ctx context.Context, path string, query url.Values) ([]cnyesArticle, error) {
 	endpoint, err := url.Parse(c.baseURL + path)
 	if err != nil {
 		return nil, fmt.Errorf("parse CNYES URL: %w", err)
 	}
 	endpoint.RawQuery = query.Encode()
-	// 使用 http.NewRequestWithContext 來創建請求，確保可以在 context 被取消時中止請求
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("create CNYES request: %w", err)
@@ -198,6 +206,7 @@ func (c *CNYESClient) request(ctx context.Context, path string, query url.Values
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		// 讀掉少量 body 讓底層連線有機會被重用。
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
 		return nil, fmt.Errorf("CNYES API returned %d", response.StatusCode)
 	}
@@ -210,6 +219,7 @@ func (c *CNYESClient) request(ctx context.Context, path string, query url.Values
 	return payload.Items.Data, nil
 }
 
+// normalize 把鉅亨網原始資料轉成 Article，並丟棄無法分類或缺少必要欄位的項目。
 func normalize(items []cnyesArticle) []Article {
 	articles := make([]Article, 0, len(items))
 	for _, item := range items {
@@ -229,7 +239,8 @@ func normalize(items []cnyesArticle) []Article {
 		if imageURL == "" {
 			imageURL = strings.TrimSpace(item.CoverSrc.Medium.Src)
 		}
-		//PublishedAt 使用 UTC 時間，前端再用使用者當地時區顯示。
+		// PublishedAt 使用 UTC 時間，前端再用使用者當地時區顯示。
+		// 文章網址由 ID 組出，確保連結一定指向鉅亨網新聞頁。
 		articles = append(articles, Article{
 			ID:          item.NewsID,
 			Title:       title,
@@ -243,6 +254,8 @@ func normalize(items []cnyesArticle) []Article {
 	return articles
 }
 
+// classify 依鉅亨網分類名稱與 slug 判斷新聞分頁。
+// case 的順序就是優先順序：同時屬於台股與美股的新聞歸在台股。
 func classify(item cnyesArticle) (Category, bool) {
 	names := []string{item.CategoryName}
 	slugs := make([]string, 0, len(item.Categories))
@@ -266,6 +279,8 @@ func classify(item cnyesArticle) (Category, bool) {
 	}
 }
 
+// stripMarkup 移除搜尋結果中用來標示關鍵字的 <mark> 標籤。
+// 前端以文字插值顯示標題，不會解析 HTML，所以這裡只需處理顯示用途。
 func stripMarkup(value string) string {
 	value = html.UnescapeString(value)
 	value = strings.ReplaceAll(value, "<mark>", "")
@@ -273,6 +288,7 @@ func stripMarkup(value string) string {
 	return strings.TrimSpace(value)
 }
 
+// deduplicateAndLimit 依 ID 去重並限制每個分類的則數；兩個分類 API 可能回傳同一則新聞。
 func deduplicateAndLimit(items []Article, limitPerCategory int) []Article {
 	seen := make(map[int64]struct{})
 	counts := make(map[Category]int)

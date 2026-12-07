@@ -54,6 +54,7 @@ import { fetchReports, type DailyReportSummary } from '../api/reports'
 const reports = ref<DailyReportSummary[]>([])
 const loading = ref(true)
 const error = ref('')
+// 保留目前請求的控制器，重新載入或離開頁面時可取消尚未完成的請求。
 let requestController: AbortController | null = null
 
 const formatPublishedAt = (value: string) => {
@@ -79,6 +80,7 @@ const loadReports = async () => {
     if (cause instanceof DOMException && cause.name === 'AbortError') return
     error.value = cause instanceof Error ? cause.message : '請稍後再試。'
   } finally {
+    // 只有最新一次請求可以結束載入狀態，避免被取消的舊請求提早把畫面標成完成。
     if (requestController === controller) loading.value = false
   }
 }

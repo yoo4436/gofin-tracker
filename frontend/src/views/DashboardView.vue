@@ -89,7 +89,8 @@ const chartContainer = ref<HTMLDivElement | null>(null);
 const matchContainer = ref<HTMLDivElement | null>(null);
 const rsiContainer = ref<HTMLDivElement | null>(null);
 
-// 四大開關狀態
+// 四個指標的顯示開關。MA 與布林通道畫在主圖上，切換只改線條可見度；
+// MACD 與 RSI 是獨立圖表，切換時需要重新計算版面大小。
 const showMa = ref(true);
 const showBb = ref(true);
 const showMacd = ref(true);
@@ -97,10 +98,12 @@ const showRsi = ref(true);
 const selectedSymbolLabel = ref('Select symbol');
 const macdLegend = ref({ dif: null as number | null, dea: null as number | null, hist: null as number | null });
 const rsiLegend = ref<number | null>(null);
+// loadKlines 需要使用 onMounted 中建立的圖表與 series，因此在 onMounted 內才指派。
 let loadKlines: ((exchangeSymbolId: number) => Promise<void>) | null = null;
 let cleanupChartInteractions = () => {};
 let latestValues: CrosshairValues | null = null;
 let isChartDataReady = false;
+// 以時間查詢各指標數值，讓滑鼠移到任一張圖時，三張圖的十字線與圖例能同步顯示同一根 K 線。
 const crosshairValues = new Map<Time, CrosshairValues>();
 
 const formatIndicatorValue = (value: number | null) => value === null ? '—' : value.toFixed(2);
@@ -127,7 +130,7 @@ let candlestickSeries: ISeriesApi<"Candlestick"> | null = null;
 let difSeries: ISeriesApi<"Line"> | null = null;
 let rsiSeries: ISeriesApi<"Line"> | null = null;
 
-// 💡 將主圖的線條變數提升到外層，這樣按鈕函數才抓得到它們來設定隱藏
+// 主圖線條宣告在外層，讓開關函式可以調整可見度。
 let ma7Series: ISeriesApi<"Line"> | null = null;
 let ma25Series: ISeriesApi<"Line"> | null = null;
 let bbUpperSeries: ISeriesApi<"Line"> | null = null;
@@ -140,13 +143,14 @@ const resizeDashboard = () => {
   if (rsiChart && rsiContainer.value && showRsi.value) rsiChart.resize(rsiContainer.value.clientWidth, 120);
 };
 
+// 三張圖上下堆疊，只在最下方那張顯示時間軸，避免重複的日期標籤。
 const updateVisibleTimeScale = () => {
   mainChart?.timeScale().applyOptions({ visible: !showMacd.value && !showRsi.value });
   macdChart?.timeScale().applyOptions({ visible: showMacd.value && !showRsi.value });
   rsiChart?.timeScale().applyOptions({ visible: showRsi.value });
 };
 
-// 💡 透過 applyOptions({ visible: false }) 實現主圖線條的動態開關
+// 只切換可見度而不移除 series，重新顯示時不必再設定一次資料。
 const handleToggleMa = () => {
   showMa.value = !showMa.value;
   if (ma7Series) ma7Series.applyOptions({ visible: showMa.value });
@@ -193,7 +197,7 @@ onMounted(async () => {
   };
   const commonRightPriceScale = { borderColor: '#d8dee8', minimumWidth: 72 };
 
-  // 1. 建立主圖
+  // 1. 建立主圖（K 線、MA、布林通道）。三張圖共用網格、十字線與時間軸樣式，讓視覺對齊。
   mainChart = createChart(chartContainer.value, {
     width: chartContainer.value.clientWidth,
     height: 400,
@@ -208,7 +212,6 @@ onMounted(async () => {
     upColor: '#26a69a', downColor: '#ef5350', borderUpColor: '#26a69a', borderDownColor: '#ef5350', wickUpColor: '#26a69a', wickDownColor: '#ef5350',
   });
 
-  // 綁定到外層變數
   ma7Series = mainChart.addSeries(LineSeries, { color: '#ba55d3', lineWidth: 1 });
   ma25Series = mainChart.addSeries(LineSeries, { color: '#4169e1', lineWidth: 1 });
   bbUpperSeries = mainChart.addSeries(LineSeries, { color: '#9e9e9e', lineWidth: 1, lineStyle: 2 });
@@ -227,7 +230,7 @@ onMounted(async () => {
   const rsi30Series = rsiChart.addSeries(LineSeries, { color: '#b0bec5', lineWidth: 1, lineStyle: 3 });
   const rsi70Series = rsiChart.addSeries(LineSeries, { color: '#b0bec5', lineWidth: 1, lineStyle: 3 });
 
-  // 4. 同步縮放
+  // 4. 同步三張圖的縮放與捲動。isSyncing 防止 A 帶動 B、B 又帶動 A 的無限迴圈。
   let isSyncing = false;
   const syncRange = (range: LogicalRange | null, targetCharts: (IChartApi | null)[]) => {
     if (isSyncing || !range) return;
@@ -239,6 +242,7 @@ onMounted(async () => {
   macdChart.timeScale().subscribeVisibleLogicalRangeChange((range) => syncRange(range, [mainChart, rsiChart]));
   rsiChart.timeScale().subscribeVisibleLogicalRangeChange((range) => syncRange(range, [mainChart, macdChart]));
 
+  // 程式呼叫 setCrosshairPosition 也會觸發 crosshairMove 事件，用旗標避免互相觸發。
   let isCrosshairSyncing = false;
   const syncCrosshair = (sourceChart: IChartApi, param: MouseEventParams<Time>) => {
     if (isCrosshairSyncing || !isChartDataReady) return;
@@ -285,7 +289,8 @@ onMounted(async () => {
   updateVisibleTimeScale();
   window.addEventListener('resize', resizeDashboard);
 
-  // 5. 抓取資料並繪圖
+  // 5. 抓取資料並繪圖。
+  // 已知限制：沒有取消前一次請求，快速切換商品時較慢的舊回應可能覆蓋新商品的圖表。
   loadKlines = async (exchangeSymbolId: number) => {
     isChartDataReady = false;
     try {
@@ -330,12 +335,14 @@ onMounted(async () => {
         if (macdChart) macdChart.timeScale().setVisibleLogicalRange(logicalRange);
         if (rsiChart) rsiChart.timeScale().setVisibleLogicalRange(logicalRange);
       }
+      // 資料就緒前不同步十字線，避免查到上一個商品留下的數值。
       isChartDataReady = true;
     } catch (error) {
       console.error('抓取失敗:', error);
     }
   };
 
+  // 進入頁面時預設顯示清單中的第一個商品。
   try {
     const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080';
     const response = await fetch(`${API_BASE_URL}/api/v1/symbols`);
@@ -349,6 +356,7 @@ onMounted(async () => {
   }
 });
 
+// 圖表物件與事件監聽不會隨元件自動釋放，離開頁面時需手動移除，避免記憶體洩漏。
 onBeforeUnmount(() => {
   cleanupChartInteractions();
   window.removeEventListener('resize', resizeDashboard);

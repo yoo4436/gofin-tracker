@@ -1,3 +1,4 @@
+// 型別對應後端 GET /api/v1/reports 與 /api/v1/reports/:id 的 JSON 格式。
 export interface DailyReportSummary {
   id: number
   title: string
@@ -13,6 +14,8 @@ export interface DailyReportDetail extends DailyReportSummary {
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080').replace(/\/+$/, '')
 
+// PublicApiError 保留 HTTP 狀態碼，讓頁面可以針對 404 等情況顯示不同訊息；
+// 網路連線失敗時 status 為 0。
 export class PublicApiError extends Error {
   readonly status: number
 
@@ -23,6 +26,7 @@ export class PublicApiError extends Error {
   }
 }
 
+// 5xx 一律顯示通用訊息，不把伺服器內部錯誤內容呈現給使用者。
 const getErrorMessage = async (response: Response) => {
   if (response.status >= 500) {
     return '日報服務暫時無法使用，請稍後再試。'
@@ -53,6 +57,8 @@ const isReportSummary = (value: unknown): value is DailyReportSummary => {
 const isReportDetail = (value: unknown): value is DailyReportDetail =>
   isReportSummary(value) && typeof Reflect.get(value, 'content') === 'string'
 
+// fetchPublicJson 統一處理公開 API 的連線錯誤與非 2xx 回應；
+// 回傳值未經驗證，呼叫端需自行檢查格式。
 const fetchPublicJson = async <T>(path: string, signal?: AbortSignal): Promise<T> => {
   let response: Response
   try {

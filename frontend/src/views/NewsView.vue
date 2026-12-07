@@ -101,6 +101,7 @@ const activeQuery = ref('')
 const feed = ref<NewsFeed | null>(null)
 const loading = ref(true)
 const error = ref('')
+// 新的搜尋會取消前一個請求，避免較慢的舊結果覆蓋新結果。
 let requestController: AbortController | null = null
 
 const sectionDefinitions: Array<{ key: NewsCategory; label: string }> = [
@@ -109,6 +110,7 @@ const sectionDefinitions: Array<{ key: NewsCategory; label: string }> = [
   { key: 'us', label: '美股' },
 ]
 
+// 後端一次回傳所有分類，前端再依分類分組，切換分頁不必重新請求。
 const sections = computed(() => sectionDefinitions.map(section => ({
   ...section,
   items: (feed.value?.articles ?? []).filter(article => article.category === section.key),
@@ -127,6 +129,7 @@ const loadNews = async (query: string) => {
     if (cause instanceof DOMException && cause.name === 'AbortError') return
     error.value = cause instanceof Error ? cause.message : '新聞載入失敗，請稍後再試。'
   } finally {
+    // 只有最新一次請求可以結束載入狀態，避免被取消的舊請求提早把畫面標成完成。
     if (requestController === controller) loading.value = false
   }
 }
