@@ -5,9 +5,11 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -16,7 +18,7 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 const (
@@ -96,10 +98,7 @@ func loadBinanceSymbols(db *sql.DB) ([]exchangeSymbol, error) {
 	return products, rows.Err()
 }
 
-// collectKlines 抓取單一商品的 K 線並逐筆 upsert。
-//
-// 目前每根 K 線各執行一次 INSERT 且沒有包在交易中：中途失敗時已寫入的資料會保留，
-// 下次執行會補齊。商品數量變多時可改為批次寫入以減少資料庫往返。
+// collectKlines 抓取單一商品的 K 線並以單一 SQL 批次 upsert。
 func collectKlines(client *http.Client, db *sql.DB, product exchangeSymbol) error {
 	endpoint, err := url.Parse(binanceKlinesURL)
 	if err != nil {
@@ -120,45 +119,114 @@ func collectKlines(client *http.Client, db *sql.DB, product exchangeSymbol) erro
 		return fmt.Errorf("Binance API returned %s", resp.Status)
 	}
 
-	// Binance 以陣列回傳每根 K 線：[開盤時間(ms), 開, 高, 低, 收, 成交量, ...]，
-	// 價格與成交量是字串，直接交給 PostgreSQL 轉成 numeric 以保留精度，不經過 float64。
-	var rawData [][]json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&rawData); err != nil {
-		return fmt.Errorf("decode Binance response: %w", err)
+	klines, err := decodeBinanceKlines(resp.Body)
+	if err != nil {
+		return err
 	}
+	if err := upsertKlines(context.Background(), db, product.ID, klines); err != nil {
+		return err
+	}
+	log.Printf("stored %d klines for %s (exchange_symbol_id=%d)", len(klines), product.TradingPairCode, product.ID)
+	return nil
+}
+
+// binanceKline 是一根解析後的 K 線。價格與成交量保留 Binance 回傳的字串，
+// 交給 PostgreSQL 轉成 numeric 以保留精度，不經過 float64。
+type binanceKline struct {
+	OpenTime time.Time
+	Open     string
+	High     string
+	Low      string
+	Close    string
+	Volume   string
+}
+
+// decodeBinanceKlines 解析 Binance 的 K 線陣列：[開盤時間(ms), 開, 高, 低, 收, 成交量, ...]。
+// 任何一根格式不符就整批失敗，避免寫入部分錯誤資料。
+// 相同開盤時間只保留最後一筆，因為同一個 upsert 陳述式不能更新同一列兩次。
+func decodeBinanceKlines(body io.Reader) ([]binanceKline, error) {
+	var rawData [][]json.RawMessage
+	if err := json.NewDecoder(body).Decode(&rawData); err != nil {
+		return nil, fmt.Errorf("decode Binance response: %w", err)
+	}
+
+	klines := make([]binanceKline, 0, len(rawData))
+	positions := make(map[int64]int, len(rawData))
 	for index, item := range rawData {
 		if len(item) < 6 {
-			return fmt.Errorf("kline %d has %d fields", index, len(item))
+			return nil, fmt.Errorf("kline %d has %d fields", index, len(item))
 		}
 		var openTimeMs int64
 		var values [5]string
 		if err := json.Unmarshal(item[0], &openTimeMs); err != nil {
-			return fmt.Errorf("decode kline %d open time: %w", index, err)
+			return nil, fmt.Errorf("decode kline %d open time: %w", index, err)
 		}
 		for i := range values {
 			if err := json.Unmarshal(item[i+1], &values[i]); err != nil {
-				return fmt.Errorf("decode kline %d field %d: %w", index, i+1, err)
+				return nil, fmt.Errorf("decode kline %d field %d: %w", index, i+1, err)
 			}
 		}
 
-		_, err := db.Exec(`
-			INSERT INTO klines (time, exchange_symbol_id, interval, open_price, high_price, low_price, close_price, volume)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-			-- 尚未收盤的當日 K 線會被重複抓取：高低點取極值、收盤價與成交量以最新為準。
-			-- 開盤價在當日開始後就不會改變，所以不更新。
-			ON CONFLICT (time, exchange_symbol_id, interval)
-			DO UPDATE SET
-				high_price = GREATEST(klines.high_price, EXCLUDED.high_price),
-				low_price = LEAST(klines.low_price, EXCLUDED.low_price),
-				close_price = EXCLUDED.close_price,
-				volume = EXCLUDED.volume`,
-			time.UnixMilli(openTimeMs), product.ID, klineInterval,
-			values[0], values[1], values[2], values[3], values[4],
-		)
-		if err != nil {
-			return fmt.Errorf("upsert kline %d: %w", index, err)
+		kline := binanceKline{
+			OpenTime: time.UnixMilli(openTimeMs).UTC(),
+			Open:     values[0],
+			High:     values[1],
+			Low:      values[2],
+			Close:    values[3],
+			Volume:   values[4],
 		}
+		if position, exists := positions[openTimeMs]; exists {
+			klines[position] = kline
+			continue
+		}
+		positions[openTimeMs] = len(klines)
+		klines = append(klines, kline)
 	}
-	log.Printf("stored %d klines for %s (exchange_symbol_id=%d)", len(rawData), product.TradingPairCode, product.ID)
+	return klines, nil
+}
+
+// upsertKlines 用一個 INSERT ... SELECT FROM unnest(...) 寫入整批 K 線，
+// 一次資料庫往返即可完成，而且整批成功或整批失敗。
+// lib/pq 的 pq.Array 不支援 []time.Time，所以時間以 RFC3339 字串傳入再轉型。
+func upsertKlines(ctx context.Context, db *sql.DB, exchangeSymbolID int, klines []binanceKline) error {
+	if len(klines) == 0 {
+		return nil
+	}
+
+	times := make([]string, len(klines))
+	opens := make([]string, len(klines))
+	highs := make([]string, len(klines))
+	lows := make([]string, len(klines))
+	closes := make([]string, len(klines))
+	volumes := make([]string, len(klines))
+	for i, kline := range klines {
+		times[i] = kline.OpenTime.Format(time.RFC3339Nano)
+		opens[i] = kline.Open
+		highs[i] = kline.High
+		lows[i] = kline.Low
+		closes[i] = kline.Close
+		volumes[i] = kline.Volume
+	}
+
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO klines (time, exchange_symbol_id, interval, open_price, high_price, low_price, close_price, volume)
+		SELECT t.open_time, $1, $2, t.open_price, t.high_price, t.low_price, t.close_price, t.volume
+		FROM unnest(
+			$3::timestamptz[], $4::numeric[], $5::numeric[], $6::numeric[], $7::numeric[], $8::numeric[]
+		) AS t(open_time, open_price, high_price, low_price, close_price, volume)
+		-- 尚未收盤的當日 K 線會被重複抓取：高低點取極值、收盤價與成交量以最新為準。
+		-- 開盤價在當日開始後就不會改變，所以不更新。
+		ON CONFLICT (time, exchange_symbol_id, interval)
+		DO UPDATE SET
+			high_price = GREATEST(klines.high_price, EXCLUDED.high_price),
+			low_price = LEAST(klines.low_price, EXCLUDED.low_price),
+			close_price = EXCLUDED.close_price,
+			volume = EXCLUDED.volume`,
+		exchangeSymbolID, klineInterval,
+		pq.Array(times), pq.Array(opens), pq.Array(highs), pq.Array(lows), pq.Array(closes), pq.Array(volumes),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert %d klines: %w", len(klines), err)
+	}
 	return nil
 }
