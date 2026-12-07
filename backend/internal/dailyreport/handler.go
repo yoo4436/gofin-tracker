@@ -17,6 +17,10 @@ import (
 
 const adminTokenHeader = "X-Daily-Report-Token"
 
+// generateWriteTimeout 需涵蓋最壞情況：GDELT 最多三次請求（各 75 秒加重試等待）
+// 再加上 Gemini 最長 2 分鐘，因此高於伺服器全域的 WriteTimeout。
+const generateWriteTimeout = 7 * time.Minute
+
 type GenerateService interface {
 	Generate(ctx context.Context, options GenerateOptions) (GenerateResult, error)
 }
@@ -42,6 +46,8 @@ func NewGenerateHandler(service GenerateService, adminToken string) gin.HandlerF
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
+		// 驗證通過後才延長寫入期限，避免未授權請求藉此長時間佔用連線。
+		extendWriteDeadline(c.Writer, generateWriteTimeout)
 
 		var request generateRequest
 		decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
@@ -121,5 +127,14 @@ func NewPublishHandler(service PublishService, adminToken string) gin.HandlerFun
 		}
 
 		c.JSON(http.StatusOK, result)
+	}
+}
+
+// extendWriteDeadline 只放寬目前這個請求的寫入期限，其他端點仍受伺服器全域逾時保護。
+// 測試用的 ResponseRecorder 不支援設定期限，此時直接略過。
+func extendWriteDeadline(writer http.ResponseWriter, timeout time.Duration) {
+	err := http.NewResponseController(writer).SetWriteDeadline(time.Now().Add(timeout))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		log.Printf("extend write deadline: %v", err)
 	}
 }

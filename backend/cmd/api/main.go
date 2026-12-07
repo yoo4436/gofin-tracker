@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"database/sql"
-	"fmt" // 新增：用於格式化字串拼接 SQL
+	"errors"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -66,6 +70,100 @@ type DailyReport struct {
 
 const defaultAllowedOrigins = "http://localhost:5173,https://gofin-tracker-flame.vercel.app"
 
+// HTTP 逾時用來限制慢速或閒置連線長時間佔用伺服器資源（例如 Slowloris）。
+// WriteTimeout 只涵蓋一般公開 API；耗時的 AI 日報產生端點會在 handler 內自行延長期限。
+const (
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 30 * time.Second
+	idleTimeout       = 60 * time.Second
+	maxHeaderBytes    = 1 << 20
+	shutdownTimeout   = 10 * time.Second
+)
+
+// Supabase 對每個專案的連線數有上限，未設上限時突發流量可能耗盡連線。
+// 預設值偏保守，部署時可用環境變數依方案調整。
+const (
+	defaultDBMaxOpenConns    = 10
+	defaultDBMaxIdleConns    = 5
+	defaultDBConnMaxLifetime = 30 * time.Minute
+	defaultDBConnMaxIdleTime = 5 * time.Minute
+)
+
+// configureGinMode 在未指定 GIN_MODE 時預設使用 release，
+// 避免正式環境輸出 debug 訊息；本機開發可明確設定 GIN_MODE=debug。
+func configureGinMode() {
+	if strings.TrimSpace(os.Getenv(gin.EnvGinMode)) == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+}
+
+// configureDBPool 依環境變數設定連線池上限，未設定或格式錯誤時使用預設值。
+func configureDBPool(db *sql.DB) {
+	maxOpen := envPositiveInt("DB_MAX_OPEN_CONNS", defaultDBMaxOpenConns)
+	maxIdle := envPositiveInt("DB_MAX_IDLE_CONNS", defaultDBMaxIdleConns)
+	// 閒置連線數大於開啟上限沒有意義，database/sql 也會自動縮減，這裡先對齊以免設定誤導。
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
+	// 定期汰換連線，讓連線池或資料庫重啟後的失效連線能被替換。
+	db.SetConnMaxLifetime(defaultDBConnMaxLifetime)
+	db.SetConnMaxIdleTime(defaultDBConnMaxIdleTime)
+}
+
+func envPositiveInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		log.Printf("%s=%q 不是正整數，改用預設值 %d", key, raw, fallback)
+		return fallback
+	}
+	return value
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
+// runHTTPServer 在收到 SIGINT/SIGTERM（Render 重新部署時會送出）後停止接收新連線，
+// 並給進行中的請求 shutdownTimeout 的時間完成。
+func runHTTPServer(server *http.Server) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Println("收到停止訊號，開始關閉 HTTP 伺服器")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return server.Shutdown(shutdownCtx)
+}
+
 func corsMiddleware(rawOrigins string) gin.HandlerFunc {
 	if strings.TrimSpace(rawOrigins) == "" {
 		rawOrigins = defaultAllowedOrigins
@@ -110,12 +208,15 @@ func main() {
 		log.Fatal("找不到 DATABASE_URL 環境變數")
 	}
 
+	// sql.Open 只驗證參數並建立連線池，不會真的連上資料庫；連線在第一次查詢時建立。
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
 		log.Fatalf("資料庫連線失敗: %v", err)
 	}
 	defer db.Close()
+	configureDBPool(db)
 
+	configureGinMode()
 	r := gin.Default()
 
 	r.Use(corsMiddleware(os.Getenv("CORS_ALLOWED_ORIGINS")))
@@ -345,7 +446,9 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	r.Run(":" + port)
+	if err := runHTTPServer(newHTTPServer(":"+port, r)); err != nil {
+		log.Fatalf("HTTP 伺服器異常停止: %v", err)
+	}
 }
 
 // =========================================================================
