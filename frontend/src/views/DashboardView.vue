@@ -103,6 +103,13 @@ let loadKlines: ((exchangeSymbolId: number) => Promise<void>) | null = null;
 let cleanupChartInteractions = () => {};
 let latestValues: CrosshairValues | null = null;
 let isChartDataReady = false;
+// 每次載入 K 線或預設商品清單都會取消前一個請求，避免較慢的舊回應覆蓋新商品的圖表；
+// 離開頁面時也會取消，避免元件卸載後才回來的資料去操作已移除的圖表。
+let klinesController: AbortController | null = null;
+let symbolsController: AbortController | null = null;
+// 使用者已自行選擇商品時，較晚回來的預設商品清單不可再覆蓋使用者的選擇。
+let hasSelectedSymbol = false;
+const isAbortError = (error: unknown) => error instanceof DOMException && error.name === 'AbortError';
 // 以時間查詢各指標數值，讓滑鼠移到任一張圖時，三張圖的十字線與圖例能同步顯示同一根 K 線。
 const crosshairValues = new Map<Time, CrosshairValues>();
 
@@ -119,6 +126,7 @@ const updateIndicatorLegends = (values: CrosshairValues | null) => {
 
 
 const handleSymbolChange = async (selectedSymbol: SymbolItem) => {
+  hasSelectedSymbol = true;
   selectedSymbolLabel.value = `${selectedSymbol.symbol_code} / ${selectedSymbol.exchange_name}`;
   await loadKlines?.(selectedSymbol.exchange_symbol_id);
 };
@@ -290,14 +298,21 @@ onMounted(async () => {
   window.addEventListener('resize', resizeDashboard);
 
   // 5. 抓取資料並繪圖。
-  // 已知限制：沒有取消前一次請求，快速切換商品時較慢的舊回應可能覆蓋新商品的圖表。
   loadKlines = async (exchangeSymbolId: number) => {
+    klinesController?.abort();
+    const controller = new AbortController();
+    klinesController = controller;
     isChartDataReady = false;
     try {
       const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080';
-      const response = await fetch(`${API_BASE_URL}/api/v1/klines?exchange_symbol_id=${encodeURIComponent(exchangeSymbolId)}`);
+      const response = await fetch(
+        `${API_BASE_URL}/api/v1/klines?exchange_symbol_id=${encodeURIComponent(exchangeSymbolId)}`,
+        { signal: controller.signal },
+      );
       if (!response.ok) throw new Error('API 失敗');
       const rawData: ApiResponse[] = await response.json();
+      // 解析期間若已有新請求或元件已卸載，就不要再更新圖表。
+      if (controller.signal.aborted) return;
       const times = rawData.map(item => item.time as Time);
 
       crosshairValues.clear();
@@ -338,26 +353,33 @@ onMounted(async () => {
       // 資料就緒前不同步十字線，避免查到上一個商品留下的數值。
       isChartDataReady = true;
     } catch (error) {
+      if (isAbortError(error)) return;
       console.error('抓取失敗:', error);
     }
   };
 
   // 進入頁面時預設顯示清單中的第一個商品。
+  symbolsController = new AbortController();
   try {
     const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080';
-    const response = await fetch(`${API_BASE_URL}/api/v1/symbols`);
+    const response = await fetch(`${API_BASE_URL}/api/v1/symbols`, { signal: symbolsController.signal });
     if (!response.ok) throw new Error('API 失敗');
     const symbols: SymbolItem[] = await response.json();
-    if (symbols.length > 0) {
+    if (!hasSelectedSymbol && symbols.length > 0) {
       await handleSymbolChange(symbols[0]);
     }
   } catch (error) {
+    if (isAbortError(error)) return;
     console.error('載入預設商品失敗:', error);
   }
 });
 
 // 圖表物件與事件監聽不會隨元件自動釋放，離開頁面時需手動移除，避免記憶體洩漏。
 onBeforeUnmount(() => {
+  klinesController?.abort();
+  symbolsController?.abort();
+  klinesController = null;
+  symbolsController = null;
   cleanupChartInteractions();
   window.removeEventListener('resize', resizeDashboard);
   mainChart?.remove();

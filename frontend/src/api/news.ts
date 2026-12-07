@@ -61,11 +61,11 @@ export const fetchNews = async (query: string, signal?: AbortSignal): Promise<Ne
     throw new Error('目前無法連上新聞服務，請稍後再試。')
   }
 
-  // 後端只有關鍵字過長時回 400，其餘錯誤統一顯示為來源暫時無法使用。
+  // 後端只有關鍵字過長時回 400、搜尋過於頻繁時回 429，其餘錯誤統一顯示為來源暫時無法使用。
   if (!response.ok) {
-    throw new Error(response.status === 400
-      ? '搜尋關鍵字過長，請縮短後再試。'
-      : '新聞來源暫時無法使用，請稍後再試。')
+    if (response.status === 400) throw new Error('搜尋關鍵字過長，請縮短後再試。')
+    if (response.status === 429) throw new Error('搜尋次數過多，請稍候幾秒再試。')
+    throw new Error('新聞來源暫時無法使用，請稍後再試。')
   }
 
   const payload: unknown = await response.json()
