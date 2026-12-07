@@ -1,5 +1,8 @@
 package dailyreport
 
+// reportSchema 回傳交給 Gemini structured output 的 JSON Schema。
+// Schema 只能約束格式，模型仍可能回傳不合規內容，所以存檔前一律再經 validateReport 檢查；
+// 修改這裡的分類或數量限制時，validateReport 也要同步調整。
 func reportSchema() map[string]any {
 	stringProperty := func(description string) map[string]any {
 		return map[string]any{"type": "string", "description": description}

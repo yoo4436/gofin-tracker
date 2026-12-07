@@ -15,12 +15,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// adminTokenHeader 是管理端點的驗證標頭。CORS 設定也需允許這個標頭。
 const adminTokenHeader = "X-Daily-Report-Token"
 
 // generateWriteTimeout 需涵蓋最壞情況：GDELT 最多三次請求（各 75 秒加重試等待）
 // 再加上 Gemini 最長 2 分鐘，因此高於伺服器全域的 WriteTimeout。
 const generateWriteTimeout = 7 * time.Minute
 
+// GenerateService 與 PublishService 讓 handler 只依賴需要的方法，方便測試替換。
 type GenerateService interface {
 	Generate(ctx context.Context, options GenerateOptions) (GenerateResult, error)
 }
@@ -34,6 +36,10 @@ type generateRequest struct {
 	DryRun bool   `json:"dry_run"`
 }
 
+// NewGenerateHandler 建立「產生日報草稿」端點。
+//
+// service 為 nil（未設定 GEMINI_API_KEY）或 adminToken 為空時回傳 503，
+// 讓功能未啟用與驗證失敗可以被區分。
 func NewGenerateHandler(service GenerateService, adminToken string) gin.HandlerFunc {
 	adminToken = strings.TrimSpace(adminToken)
 
@@ -42,6 +48,7 @@ func NewGenerateHandler(service GenerateService, adminToken string) gin.HandlerF
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "daily_report_service_unavailable"})
 			return
 		}
+		// 使用常數時間比較，避免攻擊者從回應時間差逐字猜出 token。
 		if subtle.ConstantTimeCompare([]byte(c.GetHeader(adminTokenHeader)), []byte(adminToken)) != 1 {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
@@ -50,12 +57,14 @@ func NewGenerateHandler(service GenerateService, adminToken string) gin.HandlerF
 		extendWriteDeadline(c.Writer, generateWriteTimeout)
 
 		var request generateRequest
+		// 空 body 視為使用預設值；限制大小並拒絕未知欄位，打錯欄位名稱時才會明確報錯而不是被忽略。
 		decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&request); err != nil && err != io.EOF {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "message": "body must be valid JSON"})
 			return
 		}
+		// 再讀一次確認 body 只有一個 JSON 物件，避免後面夾帶的內容被靜默丟棄。
 		if err := decoder.Decode(&struct{}{}); err != io.EOF {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_request", "message": "body must contain one JSON object"})
 			return
@@ -73,6 +82,7 @@ func NewGenerateHandler(service GenerateService, adminToken string) gin.HandlerF
 
 		result, err := service.Generate(c.Request.Context(), GenerateOptions{AsOf: asOf, DryRun: request.DryRun})
 		if err != nil {
+			// 詳細錯誤只寫入 log，回應只給錯誤代碼，避免洩漏上游服務的訊息。
 			log.Printf("generate daily report: %v", err)
 			status := http.StatusBadGateway
 			code := "daily_report_generation_failed"
@@ -91,6 +101,7 @@ func NewGenerateHandler(service GenerateService, adminToken string) gin.HandlerF
 	}
 }
 
+// NewPublishHandler 建立「發布草稿」端點，驗證方式與產生端點相同。
 func NewPublishHandler(service PublishService, adminToken string) gin.HandlerFunc {
 	adminToken = strings.TrimSpace(adminToken)
 

@@ -41,7 +41,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 
-// 對應 Go 後端的資料結構
+// 對應後端 GET /api/v1/symbols 回傳的 SymbolResponse。
 interface SymbolItem {
   id: number;
   exchange_symbol_id: number;
@@ -51,7 +51,7 @@ interface SymbolItem {
   exchange_name: string;
 }
 
-// 宣告往外傳遞的事件 (當選中商品時，通知父元件 App.vue)
+// 選擇商品後通知父元件（DashboardView）切換圖表。
 const emit = defineEmits(['select']);
 
 const isOpen = ref(false);
@@ -63,7 +63,8 @@ const searchContainerRef = ref<HTMLElement | null>(null);
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080';
 
-// 📡 呼叫後端 API
+// 已知限制：沒有取消前一次請求，快速輸入時較慢的舊結果可能覆蓋新結果。
+// 請求失敗時保留原清單並只記錄到 console，不中斷使用者操作。
 const fetchSymbols = async (query = '') => {
   isLoading.value = true;
   try {
@@ -81,31 +82,30 @@ const fetchSymbols = async (query = '') => {
   }
 };
 
-// ⌨️ 處理使用者輸入 (防抖機制 Debounce)
+// 停止輸入 300ms 後才查詢，避免每打一個字就送出一次請求。
 const handleSearch = () => {
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = setTimeout(() => {
     fetchSymbols(searchQuery.value);
-  }, 300); // 停頓 300 毫秒才發送請求給後端
+  }, 300);
 };
 
-// 🖱️ 打開選單
 const openDropdown = () => {
   if (!isOpen.value) {
     isOpen.value = true;
-    searchQuery.value = ''; // 打開時清空輸入框，準備讓使用者搜尋
-    fetchSymbols();         // 預設抓取全部列表
+    // 開啟時清空輸入框並重新載入完整清單，讓使用者從全部商品開始搜尋。
+    searchQuery.value = '';
+    fetchSymbols();
   }
 };
 
-// ✅ 選擇商品
 const selectSymbol = (item: SymbolItem) => {
-  searchQuery.value = item.symbol_code; // 把選中的代號填入輸入框
+  searchQuery.value = item.symbol_code;
   isOpen.value = false;
   emit('select', item); // 通知父元件切換圖表資料
 };
 
-// 🛡️ 點擊元件外部自動關閉
+// 點擊元件外部時關閉選單；監聽器掛在 document 上，元件卸載時必須移除。
 const handleClickOutside = (event: MouseEvent) => {
   if (searchContainerRef.value && !searchContainerRef.value.contains(event.target as Node)) {
     isOpen.value = false;

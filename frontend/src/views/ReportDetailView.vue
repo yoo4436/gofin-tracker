@@ -45,14 +45,17 @@ const loading = ref(true)
 const error = ref('')
 let requestController: AbortController | null = null
 
-// 設定 marked 讓 Markdown 裡的超連結自動在「新頁籤」開啟
+// 讓日報中的來源連結在新分頁開啟，並以 noopener 防止外部頁面透過 window.opener 操作本頁。
+// 這裡拼接的 HTML 尚未跳脫，安全性完全依賴下方的 DOMPurify，兩者不可拆開使用。
+// 注意：DOMPurify 預設可能移除 target 屬性，如需確保新分頁開啟，要在瀏覽器實測。
+// marked.setOptions 是全域設定，會影響本專案其他使用 marked 的地方。
 const renderer = new marked.Renderer()
 renderer.link = ({ href, title, text }) => {
   return `<a href="${href}" title="${title || ''}" target="_blank" rel="noopener noreferrer">${text}</a>`
 }
 marked.setOptions({ renderer })
 
-// 安全轉換與防 XSS 過濾
+// 日報內容來自 AI 產生的 Markdown，屬於不可信資料，必須先經 DOMPurify 清除可執行內容再交給 v-html。
 const parsedContent = computed(() => {
   if (!report.value?.content) return ''
   const rawHtml = marked(report.value.content) as string
@@ -76,6 +79,7 @@ const loadReport = async (routeId: string | string[] | undefined) => {
   error.value = ''
   loading.value = true
 
+  // 先在前端擋掉非正整數的 ID，避免送出必然失敗的請求。
   const rawId = Array.isArray(routeId) ? routeId[0] : routeId
   const reportId = rawId && /^\d+$/.test(rawId) ? Number(rawId) : Number.NaN
   if (!Number.isSafeInteger(reportId) || reportId < 1) {
@@ -99,6 +103,7 @@ const loadReport = async (routeId: string | string[] | undefined) => {
   }
 }
 
+// 從一篇日報連到另一篇時 Vue Router 會重用元件，需監聽 id 變化重新載入。
 watch(() => route.params.id, loadReport, { immediate: true })
 onBeforeUnmount(() => requestController?.abort())
 </script>
