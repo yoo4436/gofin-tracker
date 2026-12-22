@@ -28,6 +28,7 @@ import (
 	"index-system-backend/backend/internal/gemini"
 	"index-system-backend/backend/internal/newsfeed"
 	"index-system-backend/backend/internal/newssearch"
+	"index-system-backend/backend/internal/ratelimit"
 )
 
 // SymbolResponse 是 GET /api/v1/symbols 的單筆資料。
@@ -263,7 +264,17 @@ func main() {
 		log.Println("GEMINI_API_KEY 未設定，AI 日報產生功能停用")
 	}
 
-	v1 := r.Group("/api/v1")
+	// /api/v1 的端點會查資料庫或打外部 API，依來源 IP 加上全域上限限流；
+	// 首頁 / 不碰資料庫，保留給排程與健康檢查使用。未設定的欄位使用 ratelimit 套件的預設值。
+	apiLimiter := ratelimit.New(ratelimit.Config{
+		PerIPPerMinute:  float64(envPositiveInt("RATE_LIMIT_PER_IP_PER_MINUTE", 0)),
+		PerIPBurst:      envPositiveInt("RATE_LIMIT_PER_IP_BURST", 0),
+		GlobalPerSecond: float64(envPositiveInt("RATE_LIMIT_GLOBAL_PER_SECOND", 0)),
+		GlobalBurst:     envPositiveInt("RATE_LIMIT_GLOBAL_BURST", 0),
+		ClientIPHeader:  os.Getenv("RATE_LIMIT_CLIENT_IP_HEADER"),
+	})
+
+	v1 := r.Group("/api/v1", apiLimiter.Middleware())
 	{
 		// 最新新聞快取 5 分鐘、搜尋結果快取 1 分鐘，並限制搜尋打上游的頻率；
 		// 預設值見 newsfeed.CacheConfig。
