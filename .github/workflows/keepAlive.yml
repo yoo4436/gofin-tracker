@@ -1,20 +1,52 @@
 name: Keep Render Server Awake
 
-# 設定觸發條件
+# 這支排程同時做三件事：
+# 1. 喚醒 Render 免費方案的 API 伺服器（避免 Cold Start）。
+# 2. 透過 API 實際查詢一次 Supabase 資料庫。只戳首頁不會連線資料庫，
+#    Supabase 免費方案仍會因 7 天沒有資料庫活動而自動暫停專案。
+# 3. 每月重新啟用本 workflow 一次，避免 GitHub 在 repo 60 天沒有提交時自動停用排程。
 on:
   schedule:
-    # 使用 cron 語法，設定為每 13 分鐘執行一次
+    # 每 13 分鐘喚醒 Render 並查詢資料庫（GitHub 實際執行間隔可能更長）
     - cron: '*/13 * * * *'
-  # 加入 workflow_dispatch 允許我們在 GitHub 網頁上手動點擊測試
+    # 每月 1 日 03:17 UTC 重新啟用本 workflow
+    - cron: '17 3 1 * *'
+  # 允許在 GitHub 網頁上手動執行測試
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping API endpoint
-        # 使用 curl 發送 HTTP 請求去戳你的 Render API
+      - name: Wake Render API
+        # Cold Start 約需 30～50 秒，給足等待時間；首頁只確認伺服器活著，不碰資料庫。
         run: |
-          echo "Pinging Render API..."
-          curl -s https://gofin-tracker.onrender.com/ > /dev/null
-          echo "Ping completed!"
+          curl -fsS --retry 3 --retry-delay 20 --retry-all-errors --max-time 90 \
+            https://gofin-tracker.onrender.com/ > /dev/null
+          echo "Render API is awake"
+
+      - name: Query database through API
+        # /api/v1/symbols 會對 Supabase 執行一次 SELECT，讓資料庫留下活動紀錄。
+        # 資料庫已被暫停或連線失敗時 API 回 500，curl -f 讓這一步失敗，GitHub 會寄通知。
+        run: |
+          curl -fsS --retry 3 --retry-delay 20 --retry-all-errors --max-time 90 \
+            "https://gofin-tracker.onrender.com/api/v1/symbols?q=BTC" > /dev/null
+          echo "Database query succeeded"
+
+  keep-workflow-enabled:
+    # 只在每月那一次排程或手動執行時跑。
+    # 公開 repo 60 天沒有提交時，GitHub 會停用排程；定期呼叫啟用 API 可延續排程。
+    if: github.event.schedule == '17 3 1 * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepAlive.yml/enable"
+          echo "Workflow re-enabled"
